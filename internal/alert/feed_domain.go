@@ -17,3 +17,9 @@ type Alert struct {
 	CreatedAt   time.Time `json:"created_at"`
 	ActionPath  string    `json:"action_path"`
 }
+
+type FailingRecurringRule struct {
+	ID           string
+	Name         string
+	ScheduledFor time.Time
+}

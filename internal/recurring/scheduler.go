@@ -49,7 +49,6 @@ func (s *Scheduler) run(ctx context.Context) {
 	runs, err := s.usecase.RunDue(ctx, time.Now().UTC(), s.batchSize)
 	if err != nil {
 		slog.Error("recurring scheduler run failed", "error", err)
-		return
 	}
 	if len(runs) > 0 {
 		slog.Info("recurring scheduler executed rules", "count", len(runs))

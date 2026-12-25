@@ -34,14 +34,28 @@ func AdvanceNextRunAt(current time.Time, frequency Frequency, intervalCount int)
 		return time.Time{}, errors.New("interval_count must be positive")
 	}
 
+	var next time.Time
 	switch frequency {
 	case FrequencyWeekly:
-		return current.AddDate(0, 0, 7*intervalCount), nil
+		next = current.AddDate(0, 0, 7*intervalCount)
 	case FrequencyMonthly:
-		return caldate.AddMonthsClamped(current, intervalCount), nil
+		next = caldate.AddMonthsClamped(current, intervalCount)
 	default:
 		return time.Time{}, errors.New("invalid frequency")
 	}
+	// JSON cannot carry a later year, and far beyond it the database driver wraps
+	// around to an unrelated date.
+	if next.Year() > 9999 {
+		return time.Time{}, errors.New("interval_count is too large")
+	}
+	return next, nil
+}
+
+// RetryDelay is how long the scheduler leaves a failed rule alone: as long as the
+// occurrence is overdue, but at least a minute and at most an hour. A brief
+// failure clears quickly, and a lasting one costs one attempt per hour.
+func RetryDelay(overdue time.Duration) time.Duration {
+	return min(max(overdue, time.Minute), time.Hour)
 }
 
 func AdvancePast(current time.Time, frequency Frequency, intervalCount int, now time.Time) (time.Time, error) {
