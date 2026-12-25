@@ -297,7 +297,7 @@ erDiagram
 | 10 | `category_budgets` | id, user_id, category_id, month, limit_minor | UNIQUE(user_id, category_id, month), CHECK limit > 0 |
 | 11 | `installments` | id, user_id, name, wallet_id, category_id, total/monthly/tenor/remaining, status | CHECK remaining ≤ tenor, CHECK status ∈ {active,paid_off,cancelled} |
 | 12 | `subscriptions` | id, user_id, name, wallet_id, category_id, amount_minor, billing_cycle, next_due_date, status, account_detail | CHECK status ∈ {active,paused,cancelled} |
-| 13 | `recurring_transaction_rules` | id, user_id, name, type, wallet_id, frequency, interval_count, next_run_at, end_at, status | Partial index on active+due, CHECK status ∈ {active,paused,cancelled} |
+| 13 | `recurring_transaction_rules` | id, user_id, name, type, wallet_id, frequency, interval_count, next_run_at, retry_at, end_at, status | Partial index on active+due, CHECK status ∈ {active,paused,cancelled} |
 | 14 | `recurring_transaction_runs` | id, rule_id, user_id, scheduled_for, transaction_id, run_type | UNIQUE(rule_id, scheduled_for) — idempotency guard |
 | 15 | `debts` | id, user_id, type, counterparty_name, wallet_id, principal/paid_amount_minor, status | CHECK paid ≤ principal, CHECK type ∈ {receivable,payable}, CHECK status ∈ {open,partial,paid_off,cancelled} |
 | 16 | `debt_payments` | id, user_id, debt_id, transaction_id, amount_minor, paid_at | CASCADE on debt delete |
@@ -345,6 +345,7 @@ erDiagram
 | `000029_wallet_icon.sql` | Adds client-owned `icon` to wallets |
 | `000030_entity_colors_icons.sql` | Adds client-owned `color`/`icon` to budgets, goals, installments, subscriptions, recurring rules |
 | `000031_category_appearance_order.sql` | Adds client-owned `icon`/`color` + user-arrangeable `position` (with per-user backfill and (user_id, position) index) to categories |
+| `000035_recurring_rule_retry_at.sql` | `retry_at` di recurring rules: kapan scheduler mencoba lagi rule yang gagal (NULL = tidak sedang gagal) |
 
 ### 4.3. Scripts (Development)
 
@@ -587,12 +588,15 @@ main.go → recurring.Scheduler.Start(ctx)
   │
   └─ Setiap {interval} (default 1m):
        └─ RunDue(ctx, now, batchSize)
-            └─ Loop up to batchSize:
-                 ├─ SELECT ... FOR UPDATE SKIP LOCKED (1 active rule)
+            └─ Putaran: 1 rule jatuh tempo tertua per user. Putaran pertama melayani semua user,
+               putaran berikutnya berhenti setelah batchSize percobaan:
+                 ├─ SELECT ... FOR UPDATE SKIP LOCKED (rule itu, kalau masih jatuh tempo)
                  ├─ INSERT INTO runs ON CONFLICT DO NOTHING (idempotency)
                  ├─ CreateInTx (buat transaksi)
-                 ├─ Advance next_run_at
-                 └─ Auto-cancel if next_run > end_at
+                 ├─ Advance next_run_at, kosongkan retry_at
+                 ├─ Auto-cancel if next_run > end_at
+                 └─ Gagal → rollback ke savepoint, isi retry_at (selama keterlambatannya, 1 menit s.d. 1 jam), lanjut ke rule berikutnya.
+                      next_run_at tidak berubah; selama rule masih jatuh tempo dan retry_at terisi, rule muncul di GET /alerts
 ```
 
 ### 6.5. Budget Alert Flow
@@ -681,7 +685,7 @@ internal/server/
 | httpx | context_test.go, param_test.go, request_test.go, response_test.go, ratelimit_test.go | 371 | UserID context, bind, error mapping, UUID validation, rate limiting |
 | notification | handler_test.go, usecase_test.go | 197 | Rule list/update, defaults, channel validation |
 | quickentry | usecase_test.go | 209 | Template validation, execute |
-| recurring | service_test.go, usecase_test.go | 253 | AdvanceNextRunAt, NextState |
+| recurring | service_test.go, usecase_test.go | 289 | AdvanceNextRunAt, NextState, RetryDelay |
 | report | handler_test.go, usecase_test.go | 129 | Report handlers and month-scoped aggregation behavior |
 | splitbill | usecase_test.go | 108 | Split validation and participant share behavior |
 | tracker | service_test.go, usecase_test.go | 387 | Installment plan validation, payment |
@@ -703,7 +707,8 @@ The table below highlights high-value integration coverage. It is representative
 | category_hierarchy_test.go | 2 tests | Parent nesting, cross-user/type mismatch |
 | dashboard_integration_test.go | 3 tests | Analytics, forecast, edge cases |
 | apilog_integration_test.go | 3 tests | Log saving, health check skip, auth masking |
-| recurring_integration_test.go | 1 test | Manual run → transaction + wallet update |
+| recurring_integration_test.go | 2 tests | Manual run → transaction + wallet update |
+| recurring_scheduler_integration_test.go | 5 tests | Rule gagal ditunda + alert + menyusul sendiri, edit langsung dicoba, retry, giliran per user, batas interval |
 | pagination_integration_test.go | 1 test | Pagination metadata, sorting |
 | export_integration_test.go | 2 tests | CSV export, invalid date rejection |
 | activity_integration_test.go | 1 test | Pagination, sorting, user isolation |
@@ -741,7 +746,7 @@ make verify
 | `RUN_MIGRATIONS` | true | Auto-run migration saat startup |
 | `RECURRING_SCHEDULER_ENABLED` | true | Aktifkan background scheduler |
 | `RECURRING_SCHEDULER_INTERVAL` | 1m | Interval pengecekan scheduler |
-| `RECURRING_SCHEDULER_BATCH_SIZE` | 20 | Max rules per tick |
+| `RECURRING_SCHEDULER_BATCH_SIZE` | 20 | Percobaan per tick, setelah tiap user dapat satu |
 | `NOTIFICATION_SCHEDULER_ENABLED` | true | Aktifkan notification scheduler (pengingat jatuh tempo H-3/H-1 + ringkasan mingguan) |
 | `NOTIFICATION_SCHEDULER_INTERVAL` | 1h | Interval tick notification scheduler (send digerbang + de-dupe, aman untuk tick sering) |
 | `CORS_ALLOWED_ORIGINS` | http://localhost:5173 | Allowed CORS origins (comma-separated) |

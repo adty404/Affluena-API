@@ -58,7 +58,7 @@ The application is configured via environment variables. Copy `.env.example` to 
 | `RUN_MIGRATIONS` | Run DB migrations on startup | `true` | No |
 | `RECURRING_SCHEDULER_ENABLED` | Enable recurring transaction scheduler | `true` | No |
 | `RECURRING_SCHEDULER_INTERVAL` | Scheduler check interval | `1m` | No |
-| `RECURRING_SCHEDULER_BATCH_SIZE` | Scheduler batch size | `20` | No |
+| `RECURRING_SCHEDULER_BATCH_SIZE` | Occurrences attempted per tick, after every user got one | `20` | No |
 | `NOTIFICATION_SCHEDULER_ENABLED` | Enable the notification scheduler (due reminders H-3/H-1 + weekly summary) | `true` | No |
 | `NOTIFICATION_SCHEDULER_INTERVAL` | Notification scheduler tick interval (sends are gated + de-duped, so a frequent tick is safe) | `1h` | No |
 | `CORS_ALLOWED_ORIGINS` | Allowed CORS origins (comma-separated) | `http://localhost:5173` | No |
@@ -475,7 +475,11 @@ Quick entry execution, installment payment, subscription payment, and manual rec
 
 Monthly subscription and recurring schedules clamp month-end dates to the target month's last day. For example, January 31 advances to February 28 or 29 instead of rolling into March.
 
-Recurring transactions are executed atomically too. Each occurrence stores a unique `(rule_id, scheduled_for)` run record before creating the transaction, so scheduler races cannot double-charge the same scheduled occurrence. The native scheduler is controlled by:
+Recurring transactions are executed atomically too. Each occurrence stores a unique `(rule_id, scheduled_for)` run record before creating the transaction, so scheduler races cannot double-charge the same scheduled occurrence.
+
+All users share the scheduler, but one user's rules never hold up another's. On every tick each user with a due rule gets one occurrence, and then rounds repeat until `RECURRING_SCHEDULER_BATCH_SIZE` occurrences were attempted. When a rule fails (for example, its owner lost access to the shared wallet), its `next_run_at` stays the same and the scheduler tries it again after waiting as long as the occurrence is overdue, but at least a minute and at most an hour. While it is failing the owner sees it in `GET /api/v1/alerts`. Missed occurrences are recorded once the rule can run again, and editing a rule ends the wait, so it is tried again when its turn comes.
+
+The native scheduler is controlled by:
 
 - `RECURRING_SCHEDULER_ENABLED`
 - `RECURRING_SCHEDULER_INTERVAL`

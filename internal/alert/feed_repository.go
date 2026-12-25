@@ -7,12 +7,14 @@ import (
 	"affluena-api/internal/activity"
 	"affluena-api/internal/debt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type FeedRepository interface {
 	ListOverdueDebts(ctx context.Context, userID string) ([]debt.Debt, error)
 	ListRecentRecurringActivities(ctx context.Context, userID string, since time.Time) ([]activity.Activity, error)
+	ListFailingRecurringRules(ctx context.Context, userID string) ([]FailingRecurringRule, error)
 }
 
 type feedRepository struct {
@@ -85,4 +87,20 @@ func (r *feedRepository) ListRecentRecurringActivities(ctx context.Context, user
 		activities = append(activities, a)
 	}
 	return activities, rows.Err()
+}
+
+// ListFailingRecurringRules returns due rules whose last scheduled attempt
+// failed. A rule leaves the list once it runs or its owner edits it.
+func (r *feedRepository) ListFailingRecurringRules(ctx context.Context, userID string) ([]FailingRecurringRule, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id::text, name, next_run_at
+		FROM recurring_transaction_rules
+		WHERE user_id = $1 AND status = 'active' AND retry_at IS NOT NULL AND next_run_at <= now()
+		ORDER BY next_run_at DESC
+		LIMIT 100
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[FailingRecurringRule])
 }

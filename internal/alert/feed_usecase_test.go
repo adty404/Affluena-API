@@ -16,6 +16,7 @@ import (
 type mockFeedRepo struct {
 	debts      []debt.Debt
 	activities []activity.Activity
+	failing    []FailingRecurringRule
 }
 
 func (m *mockFeedRepo) ListOverdueDebts(ctx context.Context, userID string) ([]debt.Debt, error) {
@@ -24,6 +25,10 @@ func (m *mockFeedRepo) ListOverdueDebts(ctx context.Context, userID string) ([]d
 
 func (m *mockFeedRepo) ListRecentRecurringActivities(ctx context.Context, userID string, since time.Time) ([]activity.Activity, error) {
 	return m.activities, nil
+}
+
+func (m *mockFeedRepo) ListFailingRecurringRules(ctx context.Context, userID string) ([]FailingRecurringRule, error) {
+	return m.failing, nil
 }
 
 type mockBudgetProvider struct {
@@ -118,6 +123,27 @@ func TestFeedUseCase_List(t *testing.T) {
 	assert.Equal(t, "Aturan berulang gagal dijalankan", alerts[3].Title)
 	assert.Equal(t, "warning", alerts[3].Severity)
 	assert.Equal(t, "/recurring/rec-1/history", alerts[3].ActionPath)
+}
+
+func TestFeedUseCase_ListsFailingRecurringRules(t *testing.T) {
+	scheduledFor := time.Date(2001, 1, 10, 0, 0, 0, 0, time.UTC)
+	uc := NewFeedUseCase(&mockFeedRepo{
+		failing: []FailingRecurringRule{{ID: "rule-1", Name: "Internet", ScheduledFor: scheduledFor}},
+	}, &mockBudgetProvider{})
+
+	alerts, err := uc.List(context.Background(), "user-1", "2001-01")
+	assert.NoError(t, err)
+	assert.Len(t, alerts, 1)
+	assert.Equal(t, "recurring-rule-rule-1", alerts[0].ID)
+	assert.Equal(t, "recurring", alerts[0].Type)
+	assert.Equal(t, "warning", alerts[0].Severity)
+	assert.Equal(t, scheduledFor, alerts[0].CreatedAt)
+	assert.Equal(t, "/recurring/rule-1", alerts[0].ActionPath)
+	assert.Contains(t, alerts[0].Description, "Internet")
+
+	alert, err := uc.Get(context.Background(), "user-1", "recurring-rule-rule-1")
+	assert.NoError(t, err)
+	assert.Equal(t, alerts[0], alert)
 }
 
 func TestFeedUseCase_Get(t *testing.T) {

@@ -97,3 +97,39 @@ func TestNextStateAfterRunCancelsWhenNextRunPassesEndAt(t *testing.T) {
 		t.Fatalf("expected cancelled status, got %s", status)
 	}
 }
+
+func TestAdvanceNextRunAtRejectsIntervalBeyondYear9999(t *testing.T) {
+	start := time.Date(2026, 1, 31, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		frequency Frequency
+		interval  int
+		wantError bool
+	}{
+		{FrequencyMonthly, 12 * (9999 - 2026), false},
+		{FrequencyMonthly, 12 * (10000 - 2026), true},
+		{FrequencyMonthly, 2147483647, true},
+		{FrequencyWeekly, 52 * 100, false},
+		{FrequencyWeekly, 15249241, true},
+		{FrequencyWeekly, 2147483647, true},
+	} {
+		next, err := AdvanceNextRunAt(start, tc.frequency, tc.interval)
+		if (err != nil) != tc.wantError {
+			t.Fatalf("%s x %d: got %s err=%v, want error %v", tc.frequency, tc.interval, next, err, tc.wantError)
+		}
+	}
+}
+
+func TestRetryDelayGrowsWithOverdueTimeWithinBounds(t *testing.T) {
+	for overdue, want := range map[time.Duration]time.Duration{
+		-time.Second:        time.Minute,
+		0:                   time.Minute,
+		30 * time.Second:    time.Minute,
+		10 * time.Minute:    10 * time.Minute,
+		time.Hour:           time.Hour,
+		90 * 24 * time.Hour: time.Hour,
+	} {
+		if got := RetryDelay(overdue); got != want {
+			t.Fatalf("RetryDelay(%s) = %s, want %s", overdue, got, want)
+		}
+	}
+}

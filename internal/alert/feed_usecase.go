@@ -126,6 +126,24 @@ func (u *feedUseCase) List(ctx context.Context, userID string, monthValue string
 		})
 	}
 
+	failingRules, err := u.feedRepo.ListFailingRecurringRules(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list failing recurring rules: %w", err)
+	}
+
+	for _, rule := range failingRules {
+		alerts = append(alerts, Alert{
+			ID:          fmt.Sprintf("recurring-rule-%s", rule.ID),
+			Type:        "recurring",
+			Title:       "Aturan berulang gagal dijalankan",
+			Module:      "Recurring",
+			Description: fmt.Sprintf("\"%s\" belum bisa dicatat dan akan dicoba lagi otomatis. Periksa dompet, kategori, jumlah, dan jadwalnya.", rule.Name),
+			Severity:    "warning",
+			CreatedAt:   rule.ScheduledFor,
+			ActionPath:  fmt.Sprintf("/recurring/%s", rule.ID),
+		})
+	}
+
 	// Sort alerts by CreatedAt descending
 	sort.Slice(alerts, func(i, j int) bool {
 		return alerts[i].CreatedAt.After(alerts[j].CreatedAt)

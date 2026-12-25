@@ -3,6 +3,7 @@ package recurring
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"affluena-api/internal/page"
@@ -126,7 +127,7 @@ func (r *Repository) Update(ctx context.Context, userID string, id string, input
 		UPDATE recurring_transaction_rules
 		SET name = $3, type = $4, wallet_id = $5, to_wallet_id = $6, category_id = $7,
 			amount_minor = $8, frequency = $9, interval_count = $10, next_run_at = $11,
-			end_at = $12, status = $13, note = $14, color = $15, icon = $16, updated_at = now()
+			end_at = $12, status = $13, note = $14, color = $15, icon = $16, retry_at = NULL, updated_at = now()
 		WHERE user_id = $1 AND id = $2
 		RETURNING id::text, user_id::text, name, type, wallet_id::text, COALESCE(to_wallet_id::text, ''),
 			COALESCE(category_id::text, ''), amount_minor, frequency, interval_count, next_run_at,
@@ -168,31 +169,81 @@ func (r *Repository) RunManual(ctx context.Context, userID string, id string, no
 	return run, nil
 }
 
+// RunDue executes due occurrences. All users share the queue, so nobody's rules
+// may hold up the others:
+//   - Every user with a due rule gets one occurrence per call, however many users
+//     that is. After that, rounds repeat until limit occurrences were attempted.
+//   - A rule that fails is set aside until its retry_at. Its next_run_at does not
+//     change, so the occurrence is recorded late instead of being lost.
+//
+// The error joins the failures of single rules and, if the call had to stop
+// early, the cause. The runs are valid even when the error is not nil.
 func (r *Repository) RunDue(ctx context.Context, now time.Time, limit int) ([]Run, error) {
 	if limit <= 0 {
 		limit = 20
 	}
+	now = now.UTC()
 
 	var runs []Run
-	for len(runs) < limit {
-		run, ok, err := r.runOneDue(ctx, now.UTC())
+	var failures []error
+	attempts := 0
+	for firstRound := true; firstRound || attempts < limit; firstRound = false {
+		ruleIDs, err := r.nextDuePerUser(ctx, now)
 		if err != nil {
-			return runs, err
+			return runs, errors.Join(append(failures, err)...)
 		}
-		if !ok {
+		if len(ruleIDs) == 0 {
 			break
 		}
-		if run.ID != "" {
-			runs = append(runs, run)
+		for _, ruleID := range ruleIDs {
+			if !firstRound && attempts >= limit {
+				break
+			}
+			attempts++
+			run, failure, err := r.runDueRule(ctx, ruleID, now)
+			if err != nil {
+				return runs, errors.Join(append(failures, err)...)
+			}
+			if failure != nil {
+				failures = append(failures, fmt.Errorf("recurring rule %s: %w", ruleID, failure))
+			}
+			if run.ID != "" {
+				runs = append(runs, run)
+			}
 		}
 	}
-	return runs, nil
+	return runs, errors.Join(failures...)
 }
 
-func (r *Repository) runOneDue(ctx context.Context, now time.Time) (Run, bool, error) {
+const dueRulePredicate = `status = 'active'
+	AND next_run_at <= $1
+	AND (end_at IS NULL OR next_run_at <= end_at)
+	AND (retry_at IS NULL OR retry_at <= $1)`
+
+// nextDuePerUser returns the oldest due rule of every user, oldest first.
+func (r *Repository) nextDuePerUser(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id FROM (
+			SELECT DISTINCT ON (user_id) id::text AS id, next_run_at
+			FROM recurring_transaction_rules
+			WHERE `+dueRulePredicate+`
+			ORDER BY user_id, next_run_at
+		) AS due
+		ORDER BY next_run_at
+	`, now)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// runDueRule executes one occurrence of a rule if it is still due and nobody else
+// is working on it. failure is the reason this rule could not run; err means the
+// database could not be used.
+func (r *Repository) runDueRule(ctx context.Context, ruleID string, now time.Time) (run Run, failure error, err error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return Run{}, false, err
+		return Run{}, nil, err
 	}
 	defer tx.Rollback(ctx)
 
@@ -201,34 +252,42 @@ func (r *Repository) runOneDue(ctx context.Context, now time.Time) (Run, bool, e
 			COALESCE(category_id::text, ''), amount_minor, frequency, interval_count, next_run_at,
 			end_at, last_run_at, status, note, color, icon, created_at, updated_at
 		FROM recurring_transaction_rules
-		WHERE status = 'active'
-			AND next_run_at <= $1
-			AND (end_at IS NULL OR next_run_at <= end_at)
-		ORDER BY next_run_at ASC
-		LIMIT 1
+		WHERE `+dueRulePredicate+` AND id = $2
 		FOR UPDATE SKIP LOCKED
-	`, now))
+	`, now, ruleID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Run{}, false, nil
+		return Run{}, nil, nil
 	}
 	if err != nil {
-		return Run{}, false, err
+		return Run{}, nil, err
 	}
 
-	run, err := r.executeLocked(ctx, tx, rule, RunTypeScheduled, now)
-	if errors.Is(err, ErrAlreadyExecuted) {
-		if err := tx.Commit(ctx); err != nil {
-			return Run{}, false, err
-		}
-		return run, true, nil
-	}
+	// The savepoint undoes a failed attempt but keeps the lock on the rule.
+	attempt, err := tx.Begin(ctx)
 	if err != nil {
-		return Run{}, false, err
+		return Run{}, nil, err
+	}
+	run, failure = r.executeLocked(ctx, attempt, rule, RunTypeScheduled, now)
+	if failure == nil || errors.Is(failure, ErrAlreadyExecuted) {
+		if err := attempt.Commit(ctx); err != nil {
+			return Run{}, nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Run{}, nil, err
+		}
+		return run, nil, nil
+	}
+	if err := attempt.Rollback(ctx); err != nil {
+		return Run{}, nil, errors.Join(failure, err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE recurring_transaction_rules SET retry_at = $2 WHERE id = $1`,
+		rule.ID, now.Add(RetryDelay(now.Sub(rule.NextRunAt)))); err != nil {
+		return Run{}, nil, errors.Join(failure, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Run{}, false, err
+		return Run{}, nil, errors.Join(failure, err)
 	}
-	return run, true, nil
+	return Run{}, failure, nil
 }
 
 func (r *Repository) get(ctx context.Context, q interface {
@@ -327,7 +386,7 @@ func (r *Repository) advanceLockedRule(ctx context.Context, tx pgx.Tx, rule Rule
 
 	return scanRule(tx.QueryRow(ctx, `
 		UPDATE recurring_transaction_rules
-		SET next_run_at = $3, last_run_at = $4, status = $5, updated_at = now()
+		SET next_run_at = $3, last_run_at = $4, status = $5, retry_at = NULL, updated_at = now()
 		WHERE user_id = $1 AND id = $2
 		RETURNING id::text, user_id::text, name, type, wallet_id::text, COALESCE(to_wallet_id::text, ''),
 			COALESCE(category_id::text, ''), amount_minor, frequency, interval_count, next_run_at,
