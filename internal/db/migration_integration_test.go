@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -27,7 +28,12 @@ func TestMigrateSerializesConcurrentRunners(t *testing.T) {
 	schemaName := "migration_lock_" + time.Now().UTC().Format("20060102150405000000000")
 	schemaIdent := pgx.Identifier{schemaName}.Sanitize()
 
-	if _, err := adminPool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public`); err != nil {
+	// Tests of other packages may be migrating the same database right now, and
+	// concurrent CREATE EXTENSION IF NOT EXISTS calls can fail on a unique index.
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf(`
+		SELECT pg_advisory_xact_lock(%d);
+		CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public
+	`, migrationAdvisoryLockID)); err != nil {
 		t.Fatalf("create pgcrypto extension: %v", err)
 	}
 	if _, err := adminPool.Exec(ctx, `CREATE SCHEMA `+schemaIdent); err != nil {
